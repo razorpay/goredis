@@ -2,6 +2,8 @@ package otredis
 
 import (
 	"context"
+	"fmt"
+	"strings"
 
 	"github.com/go-redis/redis/extra/rediscmd"
 	"github.com/go-redis/redis/v8"
@@ -35,11 +37,163 @@ func (h *opentracingHook) BeforeProcess(ctx context.Context, cmd redis.Cmder) (c
 	span.SetTag(string(semconv.DBOperationKey), cmd.FullName())
 	span.SetTag(string(semconv.NetPeerNameKey), h.config.Host)
 	span.SetTag(string(semconv.NetPeerPortKey), h.config.Port)
-	span.SetTag(string(semconv.DBStatementKey), rediscmd.CmdString(cmd))
+	span.SetTag(string(semconv.DBStatementKey), sanitizedCmdString(cmd))
 
 	ctx = opentracing.ContextWithSpan(ctx, span)
 
 	return ctx, nil
+}
+
+func sanitizedCmdString(cmd redis.Cmder) string {
+	return rediscmd.CmdString(sanitizeCmd(cmd))
+}
+
+func sanitizedCmdsString(cmds []redis.Cmder) (string, string) {
+	sanitized := make([]redis.Cmder, len(cmds))
+	for i, cmd := range cmds {
+		sanitized[i] = sanitizeCmd(cmd)
+	}
+	return rediscmd.CmdsString(sanitized)
+}
+
+func sanitizeCmd(cmd redis.Cmder) redis.Cmder {
+	args := cmd.Args()
+	if len(args) == 0 {
+		return cmd
+	}
+
+	redacted, changed := redactArgs(args)
+	if !changed {
+		return cmd
+	}
+
+	safe := redis.NewCmd(context.Background(), redacted...)
+	if err := cmd.Err(); err != nil {
+		safe.SetErr(err)
+	}
+	return safe
+}
+
+func redactArgs(args []interface{}) ([]interface{}, bool) {
+	redacted := make([]interface{}, len(args))
+	copy(redacted, args)
+	changed := false
+
+	switch strings.ToLower(argString(redacted[0])) {
+	case "auth":
+		if len(redacted) >= 2 {
+			redacted[len(redacted)-1] = "?"
+			changed = true
+		}
+	case "hello":
+		i := 1
+		if i < len(redacted) && !strings.EqualFold(argString(redacted[i]), "auth") && !strings.EqualFold(argString(redacted[i]), "setname") {
+			i++
+		}
+		for i < len(redacted) {
+			switch strings.ToLower(argString(redacted[i])) {
+			case "auth":
+				if i+2 < len(redacted) {
+					redacted[i+2] = "?"
+					changed = true
+				} else if i+1 < len(redacted) {
+					redacted[i+1] = "?"
+					changed = true
+				}
+				i += 3
+			case "setname":
+				i += 2
+			default:
+				i++
+			}
+		}
+	case "config":
+		if len(redacted) >= 4 && strings.EqualFold(argString(redacted[1]), "set") {
+			for i := 2; i+1 < len(redacted); i += 2 {
+				switch strings.ToLower(argString(redacted[i])) {
+				case "requirepass", "masterauth":
+					redacted[i+1] = "?"
+					changed = true
+				}
+			}
+		}
+	case "migrate":
+		for i := 6; i < len(redacted); i++ {
+			switch strings.ToLower(argString(redacted[i])) {
+			case "auth":
+				if i+1 < len(redacted) {
+					redacted[i+1] = "?"
+					changed = true
+					i++
+				}
+			case "auth2":
+				if i+2 < len(redacted) {
+					redacted[i+2] = "?"
+					changed = true
+					i += 2
+				}
+			case "keys":
+				i = len(redacted)
+			}
+		}
+	}
+
+	for i, arg := range redacted {
+		switch v := arg.(type) {
+		case string:
+			if sanitized, ok := redactURLPassword(v); ok {
+				redacted[i] = sanitized
+				changed = true
+			}
+		case []byte:
+			if sanitized, ok := redactURLPassword(string(v)); ok {
+				redacted[i] = []byte(sanitized)
+				changed = true
+			}
+		}
+	}
+
+	return redacted, changed
+}
+
+func redactURLPassword(s string) (string, bool) {
+	scheme := strings.Index(s, "://")
+	if scheme < 0 {
+		return s, false
+	}
+	authorityStart := scheme + 3
+	authorityEnd := len(s)
+	if i := strings.IndexAny(s[authorityStart:], "/?#"); i >= 0 {
+		authorityEnd = authorityStart + i
+	}
+	at := strings.LastIndex(s[authorityStart:authorityEnd], "@")
+	if at < 0 {
+		return s, false
+	}
+	at += authorityStart
+	colon := strings.Index(s[authorityStart:at], ":")
+	if colon < 0 {
+		return s, false
+	}
+	colon += authorityStart
+	if colon+1 >= at {
+		return s, false
+	}
+	if s[colon+1:at] == "?" {
+		return s, false
+	}
+	return s[:colon+1] + "?" + s[at:], true
+}
+
+func argString(v interface{}) string {
+	switch v := v.(type) {
+	case string:
+		return v
+	case []byte:
+		return string(v)
+	default:
+		return fmt.Sprint(v)
+	}
 }
 
 func (h *opentracingHook) AfterProcess(ctx context.Context, cmd redis.Cmder) error {
@@ -56,7 +210,7 @@ func (h *opentracingHook) AfterProcess(ctx context.Context, cmd redis.Cmder) err
 }
 
 func (h *opentracingHook) BeforeProcessPipeline(ctx context.Context, cmds []redis.Cmder) (context.Context, error) {
-	summary, cmdsString := rediscmd.CmdsString(cmds)
+	summary, cmdsString := sanitizedCmdsString(cmds)
 	span, ctx := opentracing.StartSpanFromContextWithTracer(ctx, h.tracer, "pipeline "+summary)
 
 	ext.SpanKindRPCClient.Set(span)
