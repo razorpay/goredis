@@ -2,6 +2,7 @@ package otredis
 
 import (
 	"context"
+	"strings"
 
 	"github.com/go-redis/redis/extra/rediscmd"
 	"github.com/go-redis/redis/v8"
@@ -23,6 +24,109 @@ type opentracingHook struct {
 
 var _ redis.Hook = &opentracingHook{}
 
+func argText(v interface{}) string {
+	if b, ok := v.([]byte); ok {
+		return string(b)
+	}
+	s, _ := v.(string)
+	return s
+}
+
+func hasArg(args []interface{}, start int, targets ...string) bool {
+	for _, arg := range args[start:] {
+		s := argText(arg)
+		for _, target := range targets {
+			if strings.EqualFold(s, target) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// redactPrefix returns the number of leading tokens to keep for credential
+// commands, or 0 when no redaction is needed.
+func redactPrefix(args []interface{}) int {
+	if len(args) == 0 {
+		return 0
+	}
+	switch strings.ToLower(argText(args[0])) {
+	case "auth":
+		return 1
+	case "hello":
+		if hasArg(args, 1, "auth") {
+			return 1
+		}
+	case "acl":
+		if len(args) > 1 && strings.EqualFold(argText(args[1]), "setuser") {
+			return 2
+		}
+	case "config":
+		if len(args) > 2 && strings.EqualFold(argText(args[1]), "set") {
+			for i := 2; i < len(args); i += 2 {
+				if p := argText(args[i]); strings.EqualFold(p, "requirepass") || strings.EqualFold(p, "masterauth") {
+					return 2
+				}
+			}
+		}
+	case "migrate":
+		if hasArg(args, 1, "auth", "auth2") {
+			return 1
+		}
+	case "sentinel":
+		if len(args) > 1 && strings.EqualFold(argText(args[1]), "set") && hasArg(args, 2, "auth-pass", "auth-user") {
+			return 2
+		}
+		if len(args) > 2 && strings.EqualFold(argText(args[1]), "config") &&
+			strings.EqualFold(argText(args[2]), "set") && hasArg(args, 3, "auth-pass", "auth-user") {
+			return 3
+		}
+	}
+	return 0
+}
+
+func redactedCmdString(cmd redis.Cmder) string {
+	args := cmd.Args()
+	prefix := redactPrefix(args)
+	if prefix == 0 {
+		return rediscmd.CmdString(cmd)
+	}
+	if len(args) > 33 {
+		args = args[:33]
+	}
+	parts := make([]string, len(args))
+	for i, arg := range args {
+		if i < prefix {
+			parts[i] = argText(arg)
+		} else {
+			parts[i] = "?"
+		}
+	}
+	s := strings.Join(parts, " ")
+	if err := cmd.Err(); err != nil {
+		s += ": " + err.Error()
+	}
+	return s
+}
+
+func redactedCmdsString(cmds []redis.Cmder) (string, string) {
+	seen := make(map[string]struct{}, 10)
+	var names, lines []string
+	for i, cmd := range cmds {
+		if i > 100 {
+			break
+		}
+		lines = append(lines, redactedCmdString(cmd))
+		if name := cmd.FullName(); len(names) < 10 {
+			if _, ok := seen[name]; !ok {
+				seen[name] = struct{}{}
+				names = append(names, name)
+			}
+		}
+	}
+	return strings.Join(names, " "), strings.Join(lines, "\n")
+}
+
 func (h *opentracingHook) BeforeProcess(ctx context.Context, cmd redis.Cmder) (context.Context, error) {
 	span, _ := opentracing.StartSpanFromContextWithTracer(ctx, h.tracer, cmd.FullName())
 
@@ -35,7 +139,7 @@ func (h *opentracingHook) BeforeProcess(ctx context.Context, cmd redis.Cmder) (c
 	span.SetTag(string(semconv.DBOperationKey), cmd.FullName())
 	span.SetTag(string(semconv.NetPeerNameKey), h.config.Host)
 	span.SetTag(string(semconv.NetPeerPortKey), h.config.Port)
-	span.SetTag(string(semconv.DBStatementKey), rediscmd.CmdString(cmd))
+	span.SetTag(string(semconv.DBStatementKey), redactedCmdString(cmd))
 
 	ctx = opentracing.ContextWithSpan(ctx, span)
 
@@ -56,7 +160,7 @@ func (h *opentracingHook) AfterProcess(ctx context.Context, cmd redis.Cmder) err
 }
 
 func (h *opentracingHook) BeforeProcessPipeline(ctx context.Context, cmds []redis.Cmder) (context.Context, error) {
-	summary, cmdsString := rediscmd.CmdsString(cmds)
+	summary, cmdsString := redactedCmdsString(cmds)
 	span, ctx := opentracing.StartSpanFromContextWithTracer(ctx, h.tracer, "pipeline "+summary)
 
 	ext.SpanKindRPCClient.Set(span)
