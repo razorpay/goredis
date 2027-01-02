@@ -25,6 +25,8 @@ func TestHookRedactsCredentialCommands(t *testing.T) {
 		{"acl setuser", "acl setuser ? ? ?", "acl", []interface{}{"acl", "setuser", "bob", "on", ">" + testSecret}},
 		{"config set requirepass", "config set ? ?", "config", []interface{}{"config", "set", "requirepass", testSecret}},
 		{"config set masterauth", "config set ? ?", "config", []interface{}{"config", "set", "masterauth", testSecret}},
+		{"config set requirepass second pair", "config set ? ? ? ?", "config", []interface{}{"config", "set", "maxmemory", "100mb", "requirepass", testSecret}},
+		{"config set masterauth second pair", "config set ? ? ? ?", "config", []interface{}{"config", "set", "maxmemory", "100mb", "masterauth", testSecret}},
 		{"config set maxmemory", "config set maxmemory 100mb", "config", []interface{}{"config", "set", "maxmemory", "100mb"}},
 		{"migrate auth", "migrate ? ? ? ? ? ? ?", "migrate", []interface{}{"migrate", "host", "6379", "key", "0", "1000", "AUTH", testSecret}},
 		{"migrate auth2", "migrate ? ? ? ? ? ? ? ?", "migrate", []interface{}{"migrate", "host", "6379", "key", "0", "1000", "AUTH2", "user", testSecret}},

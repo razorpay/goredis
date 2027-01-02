@@ -62,9 +62,12 @@ func redactPrefix(args []interface{}) int {
 			return 2
 		}
 	case "config":
-		if len(args) > 2 && strings.EqualFold(argText(args[1]), "set") &&
-			(strings.EqualFold(argText(args[2]), "requirepass") || strings.EqualFold(argText(args[2]), "masterauth")) {
-			return 2
+		if len(args) > 2 && strings.EqualFold(argText(args[1]), "set") {
+			for i := 2; i < len(args); i += 2 {
+				if p := argText(args[i]); strings.EqualFold(p, "requirepass") || strings.EqualFold(p, "masterauth") {
+					return 2
+				}
+			}
 		}
 	case "migrate":
 		if hasArg(args, 1, "auth", "auth2") {
